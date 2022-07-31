@@ -7,6 +7,7 @@ import lombok.AllArgsConstructor;
 import javax.persistence.*;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.Locale;
 
 @Entity
 @Table(name = "document_requests")
@@ -67,7 +68,7 @@ public class DocumentRequest {
             if (value == null) {
                 return "Rp 0";
             }
-            return "Rp " + String.format("%,.0f", value).replace(',', '.');
+            return "Rp " + String.format(Locale.US, "%,.0f", value).replace(',', '.');
         }
     }
 }
