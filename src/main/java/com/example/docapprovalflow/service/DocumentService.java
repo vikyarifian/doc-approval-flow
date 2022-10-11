@@ -1,6 +1,7 @@
 package com.example.docapprovalflow.service;
 
 import com.example.docapprovalflow.model.ApprovalLog;
+
 import com.example.docapprovalflow.model.ApprovalMatrix;
 import com.example.docapprovalflow.model.DocumentRequest;
 import com.example.docapprovalflow.repository.ApprovalLogRepository;
@@ -19,8 +20,6 @@ import com.lowagie.text.pdf.PdfPCell;
 import com.lowagie.text.pdf.PdfPTable;
 import com.lowagie.text.pdf.PdfPageEventHelper;
 import com.lowagie.text.pdf.PdfWriter;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
@@ -29,15 +28,16 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
+import java.text.DecimalFormat;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
 @Service
+@Transactional
 public class DocumentService {
-
-    private static final Logger log = LoggerFactory.getLogger(DocumentService.class);
 
     @Autowired
     private DocumentRequestRepository documentRequestRepository;
@@ -48,10 +48,12 @@ public class DocumentService {
     @Autowired
     private ApprovalLogRepository approvalLogRepository;
 
+    @Autowired
+    private StrategyFactory strategyFactory;
+
     @Autowired(required = false)
     private JavaMailSender mailSender;
 
-    @Transactional
     public DocumentRequest createDraft(String title, String department, BigDecimal amount, String pdfPath) {
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Nilai nominal dokumen harus lebih besar dari nol.");
@@ -67,7 +69,6 @@ public class DocumentService {
         return documentRequestRepository.save(request);
     }
 
-    @Transactional
     public DocumentRequest submitDraft(Long id) {
         DocumentRequest request = documentRequestRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Dokumen tidak ditemukan dengan ID: " + id));
@@ -100,7 +101,6 @@ public class DocumentService {
         return request;
     }
 
-    @Transactional
     public DocumentRequest approve(Long id, String approverEmail, String comments) {
         DocumentRequest request = documentRequestRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Dokumen tidak ditemukan dengan ID: " + id));
@@ -140,7 +140,7 @@ public class DocumentService {
             if (m.getSequenceStep() > request.getCurrentStep()) {
                 if (nextMatrix == null || m.getSequenceStep() < nextMatrix.getSequenceStep()) {
                     nextMatrix = m;
-                } 
+                }
             }
         }
 
@@ -161,7 +161,6 @@ public class DocumentService {
         return request;
     }
 
-    @Transactional
     public DocumentRequest reject(Long id, String approverEmail, String comments) {
         if (comments == null || comments.trim().isEmpty()) {
             throw new IllegalArgumentException("Komentar penolakan wajib diisi (mandatory feedback).");
@@ -210,10 +209,21 @@ public class DocumentService {
     }
 
     public List<ApprovalMatrix> getMatchingSteps(DocumentRequest request) { 
-        if (request == null || request.getDepartment() == null || request.getAmount() == null || request.getAmount().getValue() == null) {
+        if (request == null || request.getDepartment() == null || request.getAmount() == null) {
             return Collections.emptyList();
         }
-        return approvalMatrixRepository.findMatchingSteps(request.getDepartment(), request.getAmount().getValue());
+
+        BigDecimal value = request.getAmount().getValue();
+        List<ApprovalMatrix> matrices = approvalMatrixRepository.findByDepartmentOrderBySequenceStepAsc(request.getDepartment());
+
+        ThresholdStrategy strategy = strategyFactory.getStrategy(value);
+        List<ApprovalMatrix> matching = new ArrayList<>();
+        for (ApprovalMatrix matrix : matrices) {
+            if (strategy.isWithinThreshold(value, matrix)) {
+                matching.add(matrix);
+            }
+        }
+        return matching;
     }
 
     public DocumentRequest getDocument(Long id) {
@@ -235,7 +245,7 @@ public class DocumentService {
 
     private void sendEmailSafe(String to, String subject, String body) { 
         if (mailSender == null) {
-            log.info("Email Mock Dispatch [To: {} | Subject: {}]: {}", to, subject, body);
+            System.out.println("Email Mock Dispatch [To: " + to + " | Subject: " + subject + "]: " + body);
             return;
         }
         try {
@@ -245,15 +255,18 @@ public class DocumentService {
             message.setText(body);
             mailSender.send(message);
         } catch (Exception e) {
-            log.error("Gagal mengirim email ke {}: {}", to, e.getMessage(), e);
+            System.err.println("Gagal mengirim email ke " + to + ": " + e.getMessage());
         }
     }
 
     private String formatCurrencyInconsistent(BigDecimal val) {
-        if (val == null) {
-            return "Rp 0";
+        if (val == null) return "Rp 0";
+        try {
+            DecimalFormat df = (DecimalFormat) DecimalFormat.getCurrencyInstance(new Locale("id", "ID"));
+            return df.format(val);
+        } catch (Exception e) {
+            return "Rp " + val.toString();
         }
-        return "Rp " + String.format(Locale.US, "%,.0f", val).replace(',', '.');
     }
 
     public byte[] generatePdfSummary(Long id) {
@@ -264,13 +277,12 @@ public class DocumentService {
             Document document = new Document(PageSize.A4, 36, 36, 54, 36);
             PdfWriter writer = PdfWriter.getInstance(document, baos);
 
-            final BaseFont bf = BaseFont.createFont(BaseFont.HELVETICA_BOLD, BaseFont.CP1252, BaseFont.NOT_EMBEDDED);
-
             writer.setPageEvent(new PdfPageEventHelper() {
                 @Override
                 public void onEndPage(PdfWriter writer, Document doc) {
                     PdfContentByte cb = writer.getDirectContentUnder();
                     try {
+                        BaseFont bf = BaseFont.createFont(BaseFont.HELVETICA_BOLD, BaseFont.CP1252, BaseFont.NOT_EMBEDDED);
                         cb.saveState();
                         cb.beginText();
                         cb.setColorFill(new java.awt.Color(230, 230, 230));
@@ -279,7 +291,7 @@ public class DocumentService {
                         String watermarkText = "DRAFT";
                         if (docRequest.getStatus() == DocumentRequest.DocumentStatus.APPROVED) {
                             watermarkText = "DISETUJUI / APPROVED";
-                        } else if (docRequest.getStatus() == DocumentRequest.DocumentStatus.REJECTED) { 
+                        } else if (docRequest.getStatus() == DocumentRequest.DocumentStatus.REJECTED) {
                             watermarkText = "DITOLAK / REJECTED";
                         } else if (docRequest.getStatus() == DocumentRequest.DocumentStatus.PENDING) {
                             watermarkText = "PROSES / PENDING";
